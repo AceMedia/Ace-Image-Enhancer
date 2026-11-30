@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Build the distributable without tests, source maps or development files."""
 from pathlib import Path
+import re
 import hashlib
 import zipfile
 root = Path(__file__).resolve().parents[1]
-out = root / 'dist' / 'ace-image-enhancer-1.4.2.zip'
+version = re.search(r'^ \* Version: ([0-9.]+)$', (root / 'ace-image-enhancer.php').read_text(), re.M).group(1)
+out = root / 'dist' / f'ace-image-enhancer-{version}.zip'
 out.parent.mkdir(exist_ok=True)
 with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as archive:
     for path in sorted(root.rglob('*')):

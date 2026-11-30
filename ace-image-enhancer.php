@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Ace Image Enhancer
  * Description: Adds modern image handling (WebP/AVIF) with configurable settings and secure SVG upload support with XSS sanitization.
- * Version: 1.4.3
+ * Version: 1.4.4
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: Shane Rounce, AceMedia
@@ -15,6 +15,8 @@ if (!defined('ABSPATH')) exit;
 class Ace_Image_Enhancer {
 
     private $options;
+    private $picture_originals = [];
+    private $attachment_hosts = [];
 
     public function __construct() {
         // Load settings
@@ -43,7 +45,12 @@ class Ace_Image_Enhancer {
             // cover backgrounds carry hard-coded URLs. Point all of them at the modern sibling.
             add_filter('wp_calculate_image_srcset_meta', [$this, 'align_srcset_meta'], 10, 3);
             add_filter('wp_calculate_image_srcset', [$this, 'serve_modern_srcset']);
-            add_filter('wp_content_img_tag', [$this, 'serve_modern_img_tag']);
+            // Inspect the enclosing markup so authored pictures keep their art direction.
+            if (function_exists('wp_start_template_enhancement_output_buffer')) {
+                add_filter('wp_template_enhancement_output_buffer', [$this, 'serve_pictures'], 5);
+            } else {
+                add_filter('the_content', [$this, 'serve_pictures'], 20);
+            }
             add_filter('render_block', [$this, 'serve_modern_backgrounds']);
 
             // Override WordPress default image quality with our setting
@@ -755,6 +762,9 @@ class Ace_Image_Enhancer {
         // Instead we convert the already-generated thumbnail files one at a time,
         // freeing the GD resource after each one.
         $meta = wp_get_attachment_metadata($attachment_id) ?: [];
+        if (preg_match('/\.(?:jpe?g|png)$/i', $source_file)) {
+            $meta['ace_originals'][basename($dest)] = basename($source_file);
+        }
         $dir  = trailingslashit(dirname($file));
 
         if (!empty($meta['sizes'])) {
@@ -782,6 +792,9 @@ class Ace_Image_Enhancer {
                     $this->forget_modern_check($thumb_destination['target_file']);
                     if (!$this->get_option('keep_originals') && $this->should_replace_originals() && $thumb_source !== $thumb_destination['target_file'] && file_exists($thumb_source)) {
                         wp_delete_file($thumb_source);
+                    }
+                    if (preg_match('/\.(?:jpe?g|png)$/i', $thumb_source)) {
+                        $meta['ace_originals'][basename($new_thumb)] = basename($thumb_source);
                     }
                     $meta['sizes'][$size_name]['file']      = basename($thumb_destination['target_file']);
                     $meta['sizes'][$size_name]['mime-type'] = $mime_type;
@@ -1738,7 +1751,10 @@ class Ace_Image_Enhancer {
         // every size request, so a thumbnail request could serve a multi-MB file - and
         // for already-webp uploads the "swap" resolved to the original itself.
         // Thumbnails must stay thumbnails.)
-        $modern = $this->modern_url((string) $image[0], true);
+        $url = (string) $image[0];
+        $this->attachment_hosts[get_current_blog_id()][strtolower((string) wp_parse_url($url, PHP_URL_HOST))] = true;
+        $this->remember_attachment_originals($attachment_id, $url);
+        $modern = $this->modern_url($url, true);
         if ($modern !== null) {
             $image[0] = $modern;
         }
@@ -1785,19 +1801,96 @@ class Ace_Image_Enhancer {
         return $sources;
     }
 
-    /** src and srcset of each <img> in post content and block templates (wp_filter_content_tags). */
-    public function serve_modern_img_tag($img) {
-        if (!is_string($img) || !preg_match('/\.(?:jpe?g|png)/i', $img)) return $img;
-        return preg_replace_callback('/\b(src|srcset)=(["\'])(.*?)\2/i', function ($m) {
-            if (strtolower($m[1]) === 'srcset') {
-                $value = preg_replace_callback('/[^\s,]+\.(?:jpe?g|png)(?:\?[^\s,]*)?(?=[\s,]|$)/i', function ($u) {
-                    return $this->modern_url($u[0]) ?? $u[0];
-                }, $m[3]);
-            } else {
-                $value = $this->modern_url($m[3]) ?? $m[3];
+    /** Keep the WordPress rendition names before Core constructs its modern srcset. */
+    private function remember_attachment_originals($attachment_id, $url) {
+        $meta = wp_get_attachment_metadata($attachment_id);
+        if (empty($meta['file'])) return;
+        $pairs = (array) ($meta['ace_originals'] ?? []);
+        $sizes = array_column((array) ($meta['sizes'] ?? []), 'file');
+        $sizes[] = wp_basename($meta['file']);
+        foreach ($sizes as $name) {
+            if (preg_match('/\.(?:jpe?g|png)$/i', $name)) {
+                $pairs[preg_replace('/\.(?:jpe?g|png)$/i', '.' . $this->modern_format(), $name)] = $name;
             }
-            return $m[1] . '=' . $m[2] . $value . $m[2];
-        }, $img);
+        }
+        $suffix = strcspn($url, '?#');
+        $address = substr($url, 0, $suffix);
+        $dir = substr($address, 0, strrpos($address, '/') + 1);
+        foreach ($pairs as $rendition => $original) {
+            if (!is_string($rendition) || !is_string($original) || wp_basename($rendition) !== $rendition || wp_basename($original) !== $original) continue;
+            $this->picture_originals[get_current_blog_id()][$dir . rawurlencode($rendition) . substr($url, $suffix)] = $dir . rawurlencode($original) . substr($url, $suffix);
+        }
+    }
+
+    /** Return a verified original and its modern sibling for this exact rendition. */
+    private function picture_pair($url) {
+        if (!is_string($url) || $url === '') return null;
+        $original = $this->picture_originals[get_current_blog_id()][$url] ?? $url;
+        $modern = $this->modern_url($original, false, true);
+        if (!$modern || ($url !== $original && $url !== $modern)) return null;
+        return [$original, $modern];
+    }
+
+    /** Add typed sources while keeping the image and its original responsive candidates usable. */
+    public function serve_pictures($html) {
+        if (!is_string($html) || stripos($html, '<img') === false || !class_exists('WP_HTML_Tag_Processor')) return $html;
+        $tags = new WP_HTML_Tag_Processor($html);
+        $marker = 'data-lens-' . wp_generate_uuid4();
+        $sources = [];
+        $excluded = ['PICTURE', 'TEMPLATE', 'NOSCRIPT', 'SVG', 'SCRIPT', 'STYLE', 'TEXTAREA'];
+        $depth = [];
+        while ($tags->next_tag(['tag_closers' => 'visit'])) {
+            $tag = $tags->get_tag();
+            if (in_array($tag, $excluded, true)) {
+                // Core consumes raw-text elements as a single token.
+                if (in_array($tag, ['SCRIPT', 'STYLE', 'TEXTAREA'], true)) continue;
+                if ($tags->is_tag_closer()) {
+                    if (isset($depth[$tag]) && --$depth[$tag] <= 0) unset($depth[$tag]);
+                } elseif ($tag !== 'SVG' || !method_exists($tags, 'has_self_closing_flag') || !$tags->has_self_closing_flag()) {
+                    $depth[$tag] = ($depth[$tag] ?? 0) + 1;
+                }
+                continue;
+            }
+            if ($depth || $tag !== 'IMG' || $tags->is_tag_closer()) continue;
+            $src = $tags->get_attribute('src');
+            if (is_string($src) && preg_match('/\.(?:webp|avif)$/i', (string) wp_parse_url($src, PHP_URL_PATH))
+                && preg_match('/(?:^|\s)wp-image-(\d+)(?:\s|$)/', (string) $tags->get_attribute('class'), $attachment)) {
+                // Use the media library's own URL to identify the directory of a saved image block.
+                $attachment_url = wp_get_attachment_url((int) $attachment[1]);
+                if ($attachment_url) $this->remember_attachment_originals((int) $attachment[1], $attachment_url);
+            }
+            $pair = $this->picture_pair($src);
+            if (!$pair) continue;
+            $responsive = $tags->get_attribute('srcset');
+            $modern = [$pair[1]];
+            $originals = [];
+            if (is_string($responsive) && $responsive !== '') {
+                $modern = [];
+                foreach (explode(',', $responsive) as $candidate) {
+                    if (!preg_match('/^\s*(\S+)\s+(\d+w|(?:\d+(?:\.\d+)?|\.\d+)x)\s*$/D', $candidate, $parts)) continue 2;
+                    $sized = $this->picture_pair($parts[1]);
+                    // A native modern candidate without a known original cannot be a fallback.
+                    if (!$sized && !preg_match('/\.(?:jpe?g|png)$/i', (string) wp_parse_url($parts[1], PHP_URL_PATH))) continue 2;
+                    $originals[] = ($sized[0] ?? $parts[1]) . ' ' . $parts[2];
+                    if ($sized) $modern[] = $sized[1] . ' ' . $parts[2];
+                }
+                if (!$modern) continue;
+            }
+            $sizes = $tags->get_attribute('sizes');
+            $source = '<source type="image/' . esc_attr($this->modern_format()) . '" srcset="' . esc_attr(implode(', ', $modern)) . '"';
+            if (is_string($sizes) && $sizes !== '') $source .= ' sizes="' . esc_attr($sizes) . '"';
+            $tags->set_attribute($marker, (string) count($sources));
+            $sources[] = $source . '>';
+            if ($tags->get_attribute('src') !== $pair[0]) $tags->set_attribute('src', $pair[0]);
+            if ($originals && $responsive !== implode(', ', $originals)) $tags->set_attribute('srcset', implode(', ', $originals));
+        }
+        if (!$sources) return $html;
+        // Core places a newly added attribute immediately after the tag name. Match only our
+        // marked tags, respecting quoted '>' characters in the other attributes.
+        $pattern = '~(<img) ' . $marker . '="(\d+)"((?:[^\'"<>]|"[^"]*"|\'[^\']*\')*>)~i';
+        return preg_replace_callback($pattern, static function ($match) use ($sources) {
+            return '<picture>' . $sources[(int) $match[2]] . $match[1] . $match[3] . '</picture>';
+        }, $tags->get_updated_html()) ?? $html;
     }
 
     /** CSS backgrounds in block markup, e.g. parallax covers' background-image:url(...). */
@@ -1814,15 +1907,20 @@ class Ace_Image_Enhancer {
      * root counts, since content can reference another blog's uploads. The existence check is cached
      * in the object cache for an hour and per request, so a page full of srcsets costs no disk stats.
      */
-    private function modern_url($url, $is_attachment = false) {
-        static $memo = [];
-        static $media_hosts = [];
-        if (isset($memo[$url])) return $memo[$url] ?: null;
+    private function modern_url($url, $is_attachment = false, $require_original = false) {
+        $site = get_current_blog_id();
+        $host = strtolower((string) wp_parse_url($url, PHP_URL_HOST));
+        if ($is_attachment && $host !== '') $this->attachment_hosts[$site][$host] = true;
+        $uploads = wp_get_upload_dir();
+        if ($host !== '' && $host !== strtolower((string) wp_parse_url($uploads['baseurl'], PHP_URL_HOST)) && empty($this->attachment_hosts[$site][$host])) return null;
 
-        if (!preg_match('/\.(jpe?g|png)(?=$|\?)/i', $url)) return null;
+        if (!in_array(strtolower((string) wp_parse_url($url, PHP_URL_SCHEME)), ['', 'http', 'https'], true)) return null;
+        $suffix = strcspn($url, '?#');
+        $address = substr($url, 0, $suffix);
+        if (!preg_match('/\.(jpe?g|png)$/i', $address)) return null;
         [$root, $prefix] = $this->uploads_root();
         $path = rawurldecode((string) wp_parse_url($url, PHP_URL_PATH));
-        if ($root === '' || strpos($path, '..') !== false) return null;
+        if ($root === '' || strpos($path, '..') !== false || strpos($path, chr(0)) !== false) return null;
 
         if (strpos($path, $prefix) === 0) {
             $relative = substr($path, strlen($prefix));
@@ -1831,11 +1929,12 @@ class Ace_Image_Enhancer {
             // the year/month path still names the local file. Only hosts WordPress itself gave
             // us for an attachment count, so a hotlinked image elsewhere is left alone.
             $host = strtolower((string) wp_parse_url($url, PHP_URL_HOST));
-            if ($is_attachment && $host !== '') $media_hosts[$host] = true;
-            if (empty($media_hosts[$host]) || !preg_match('#/(\d{4}/\d{2}/[^/]+)$#', $path, $tail)) return null;
+            if (empty($this->attachment_hosts[$site][$host]) || !preg_match('#/(\d{4}/\d{2}/[^/]+)$#', $path, $tail)) return null;
             $relative = $tail[1];
         }
 
+        $has_original = is_file($root . '/' . $relative);
+        if ($require_original && !$has_original) return null;
         $format = $this->modern_format();
         $modern_path = wp_normalize_path(preg_replace('/\.(jpe?g|png)$/i', '.' . $format, $root . '/' . $relative));
 
@@ -1845,15 +1944,18 @@ class Ace_Image_Enhancer {
             $has_modern = file_exists($modern_path) ? '1' : '0';
             wp_cache_set($cache_key, $has_modern, 'ace_image_enhancer', HOUR_IN_SECONDS);
         }
-        if ('1' !== $has_modern) return null;
+        if ('1' !== $has_modern || ($require_original && !is_file($modern_path))) return null;
 
-        return $memo[$url] = preg_replace('/\.(jpe?g|png)(?=$|\?)/i', '.' . $format, $url);
+        $modern = preg_replace('/\.(jpe?g|png)$/i', '.' . $format, $address) . substr($url, $suffix);
+        if ($has_original) $this->picture_originals[$site][$modern] = $url;
+        return $modern;
     }
 
     /** [uploads root dir, its URL path with trailing slash], network-wide (sites/N stripped). */
     private function uploads_root() {
-        static $root = null;
-        if ($root === null) {
+        static $roots = [];
+        $site = get_current_blog_id();
+        if (!isset($roots[$site])) {
             $up  = wp_upload_dir(null, false);
             $dir = rtrim(wp_normalize_path((string) $up['basedir']), '/');
             $url = rtrim((string) wp_parse_url((string) $up['baseurl'], PHP_URL_PATH), '/');
@@ -1861,9 +1963,9 @@ class Ace_Image_Enhancer {
                 $dir = preg_replace('#/sites/\d+$#', '', $dir);
                 $url = preg_replace('#/sites/\d+$#', '', $url);
             }
-            $root = ($dir !== '' && $url !== '') ? [$dir, $url . '/'] : ['', ''];
+            $roots[$site] = ($dir !== '' && $url !== '') ? [$dir, $url . '/'] : ['', ''];
         }
-        return $root;
+        return $roots[$site];
     }
 
     /**

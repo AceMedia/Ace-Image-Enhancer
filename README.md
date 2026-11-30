@@ -8,6 +8,7 @@ Ace Image Enhancer adds modern image handling to WordPress. It converts uploaded
 - Lets WordPress read WebP EXIF orientation, credit and copyright on PHP 8.6 when the EXIF extension is available. Older PHP keeps its existing behaviour. Metadata is handled by WordPress, independently of the conversion format setting. Existing files are not rewritten.
 - Configurable image quality (default 85).
 - Option to keep original files, or to replace them with the converted versions.
+- Responsive pictures offer a typed WebP or AVIF source and retain the JPEG or PNG for browsers that need it. Both browsers receive the same cacheable HTML. Keep originals enabled to use this feature. Lens respects existing picture markup and leaves native modern uploads alone when it has no recorded original.
 - Serves modern formats in image sources, `srcset`, content image tags and block backgrounds.
 - SVG upload support, with sanitisation of uploaded SVG files.
 - Optional in-admin SVG editor (disabled by default), built on SVG-Edit.

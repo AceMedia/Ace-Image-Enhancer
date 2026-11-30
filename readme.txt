@@ -2,9 +2,9 @@
 Contributors: shanerounce
 Tags: images, webp, avif, svg, performance
 Requires at least: 6.0
-Tested up to: 7.0
+Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.4.3
+Stable tag: 1.4.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -13,6 +13,8 @@ Adds modern image handling (WebP/AVIF) with configurable settings and secure SVG
 == Description ==
 
 Adds modern image handling (WebP/AVIF) with configurable settings and secure SVG upload support with XSS sanitization.
+
+With a retained JPEG or PNG and a matching modern copy, Lens can offer both in a responsive picture. The browser picks the format from the same HTML, including pages served from Ace Redis Cache. Existing picture elements keep their own sources. On WordPress with template enhancement this covers the rendered page. Earlier versions with the HTML Tag Processor apply it to post content.
 
 == Installation ==
 
@@ -28,6 +30,11 @@ Adds modern image handling (WebP/AVIF) with configurable settings and secure SVG
 Open an issue on the plugin's GitHub repository.
 
 == Changelog ==
+
+= 1.4.4 =
+* Serve WebP or AVIF in a typed picture source with the retained JPEG or PNG as the browser fallback.
+* Keep responsive sizes, dimensions and loading attributes. Record original filenames during reprocessing.
+* Build the release ZIP using the version in the plugin header.
 
 = 1.4.3 =
 * Let WordPress read WebP EXIF orientation, credit and copyright on PHP 8.6 with EXIF enabled.
